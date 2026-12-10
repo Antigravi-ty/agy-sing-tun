@@ -1,0 +1,151 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+func startMockSocks5Echo(t *testing.T, tag string) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleMockSocks5Conn(c, tag)
+		}
+	}()
+	return ln.Addr().String(), func() {
+		_ = ln.Close()
+		<-done
+	}
+}
+
+func handleMockSocks5Conn(c net.Conn, tag string) {
+	defer c.Close()
+	buf := make([]byte, 256)
+	// Method negotiation
+	if _, err := io.ReadFull(c, buf[:2]); err != nil {
+		return
+	}
+	nMethods := int(buf[1])
+	if _, err := io.ReadFull(c, buf[:nMethods]); err != nil {
+		return
+	}
+	if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+	// Request: VER CMD RSV ATYP
+	if _, err := io.ReadFull(c, buf[:4]); err != nil {
+		return
+	}
+	switch buf[3] {
+	case 0x01:
+		_, _ = io.ReadFull(c, buf[:4+2])
+	case 0x03:
+		_, _ = io.ReadFull(c, buf[:1])
+		_, _ = io.ReadFull(c, buf[:int(buf[0])+2])
+	case 0x04:
+		_, _ = io.ReadFull(c, buf[:16+2])
+	}
+	// Reply success
+	reply := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0}
+	binary.BigEndian.PutUint16(reply[8:10], 1080)
+	if _, err := c.Write(reply); err != nil {
+		return
+	}
+	// Echo tag + payload
+	payload := make([]byte, 64)
+	n, err := c.Read(payload)
+	if err != nil && n == 0 {
+		return
+	}
+	_, _ = c.Write(append([]byte(tag+":"), payload[:n]...))
+}
+
+func TestControlSwitchAndHotSwap(t *testing.T) {
+	addrA, stopA := startMockSocks5Echo(t, "A")
+	defer stopA()
+	addrB, stopB := startMockSocks5Echo(t, "B")
+	defer stopB()
+
+	h, err := NewBridgeHandler(addrA, "", nil)
+	if err != nil {
+		t.Fatalf("NewBridgeHandler failed: %v", err)
+	}
+	mux := NewControlMux(h)
+
+	// 1. Health & initial status
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /health, got %d", rec.Code)
+	}
+
+	// 2. Traffic goes to A initially
+	c1, s1 := net.Pipe()
+	go h.NewConnectionEx(context.Background(), s1, M.ParseSocksaddr("172.19.0.1:12345"), M.ParseSocksaddr("1.1.1.1:80"), nil)
+	_, _ = c1.Write([]byte("hello"))
+	resp1 := make([]byte, 64)
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n1, err := c1.Read(resp1)
+	_ = c1.Close()
+	if err != nil {
+		t.Fatalf("read from A failed: %v", err)
+	}
+	if string(resp1[:n1]) != "A:hello" {
+		t.Fatalf("expected A:hello, got %q", string(resp1[:n1]))
+	}
+
+	// 3. Reject invalid switch
+	badReq := httptest.NewRequest(http.MethodPost, "/switch", bytes.NewBufferString(`{"upstream":"not-a-port"}`))
+	badRec := httptest.NewRecorder()
+	mux.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid upstream, got %d", badRec.Code)
+	}
+
+	// 4. Switch to B
+	swBody, _ := json.Marshal(switchRequest{Upstream: addrB})
+	swReq := httptest.NewRequest(http.MethodPost, "/switch", bytes.NewBuffer(swBody))
+	swRec := httptest.NewRecorder()
+	mux.ServeHTTP(swRec, swReq)
+	if swRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /switch, got %d (%s)", swRec.Code, swRec.Body.String())
+	}
+
+	// 5. New traffic goes to B
+	c2, s2 := net.Pipe()
+	go h.NewConnectionEx(context.Background(), s2, M.ParseSocksaddr("172.19.0.1:12346"), M.ParseSocksaddr("1.1.1.1:80"), nil)
+	_, _ = c2.Write([]byte("world"))
+	resp2 := make([]byte, 64)
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n2, err := c2.Read(resp2)
+	_ = c2.Close()
+	if err != nil {
+		t.Fatalf("read from B failed: %v", err)
+	}
+	if string(resp2[:n2]) != "B:world" {
+		t.Fatalf("expected B:world, got %q", string(resp2[:n2]))
+	}
+	if h.TotalSwitches() != 1 {
+		t.Fatalf("expected TotalSwitches=1, got %d", h.TotalSwitches())
+	}
+}
