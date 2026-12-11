@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,22 +16,46 @@ import (
 	"github.com/sagernet/sing/common/logger"
 )
 
+func parseTUNPrefixes(inet4Str string, inet6Str string) ([]netip.Prefix, []netip.Prefix, error) {
+	p4, err := netip.ParsePrefix(strings.TrimSpace(inet4Str))
+	if err != nil || !p4.Addr().Is4() {
+		return nil, nil, fmt.Errorf("invalid -inet4 prefix %q: %w", inet4Str, err)
+	}
+	v4 := []netip.Prefix{p4}
+	var v6 []netip.Prefix
+	trimmed6 := strings.TrimSpace(inet6Str)
+	if trimmed6 != "" {
+		p6, err := netip.ParsePrefix(trimmed6)
+		if err != nil || !p6.Addr().Is6() {
+			return nil, nil, fmt.Errorf("invalid -inet6 prefix %q: %w", inet6Str, err)
+		}
+		v6 = []netip.Prefix{p6}
+	}
+	return v4, v6, nil
+}
+
 func main() {
 	tunName := flag.String("tun", "utun", "TUN interface name")
 	inet4 := flag.String("inet4", "172.19.0.1/30", "IPv4 address prefix")
+	inet6 := flag.String("inet6", "fdfe:dcba:9876::1/126", "IPv6 address prefix (empty to disable)")
 	mtu := flag.Uint("mtu", 9000, "TUN MTU")
 	stackName := flag.String("stack", "gvisor", "TUN stack (gvisor|system|mixed)")
 	upstream := flag.String("upstream", "127.0.0.1:11400", "Initial SOCKS5 upstream address")
 	dnsAddr := flag.String("dns", "127.0.0.1:1053", "DNS forward target (UDP)")
+	allowExternalDNS := flag.Bool("allow-external-dns", false, "Allow non-loopback -dns target when -auto-route is enabled")
 	controlAddr := flag.String("control", "127.0.0.1:11409", "HTTP control listen address")
 	autoRoute := flag.Bool("auto-route", true, "Enable sing-tun auto route")
 	strictRoute := flag.Bool("strict-route", false, "Enable strict route")
 	udpTimeout := flag.Duration("udp-timeout", 5*time.Minute, "UDP NAT timeout")
 	flag.Parse()
 
-	prefix, err := netip.ParsePrefix(*inet4)
+	v4Prefixes, v6Prefixes, err := parseTUNPrefixes(*inet4, *inet6)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid -inet4 prefix: %v\n", err)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	if err := ValidateDNSLoopGuard(*dnsAddr, *autoRoute, *allowExternalDNS); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid -dns config: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -61,7 +86,8 @@ func main() {
 
 	tunOpts := tun.Options{
 		Name:         *tunName,
-		Inet4Address: []netip.Prefix{prefix},
+		Inet4Address: v4Prefixes,
+		Inet6Address: v6Prefixes,
 		MTU:          uint32(*mtu),
 		AutoRoute:    *autoRoute,
 		StrictRoute:  *strictRoute,
@@ -94,7 +120,7 @@ func main() {
 	}
 	defer stack.Close()
 
-	fmt.Printf("agy-sing-tun started: tun=%s stack=%s upstream=%s control=%s\n", *tunName, *stackName, *upstream, *controlAddr)
+	fmt.Printf("agy-sing-tun started: tun=%s stack=%s inet4=%s inet6=%s upstream=%s control=%s\n", *tunName, *stackName, *inet4, *inet6, *upstream, *controlAddr)
 	<-ctx.Done()
 
 	if ctrlSrv != nil {
