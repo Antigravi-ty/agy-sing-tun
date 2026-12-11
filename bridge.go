@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -31,6 +32,27 @@ type BridgeHandler struct {
 	activeConns   atomic.Int64
 	totalSwitches atomic.Int64
 	dialTimeout   time.Duration
+}
+
+// ValidateDNSLoopGuard prevents TUN routing loops when -auto-route is enabled
+// by requiring -dns to point to a loopback address unless explicitly allowed.
+func ValidateDNSLoopGuard(dnsAddr string, autoRoute bool, allowExternalDNS bool) error {
+	if !autoRoute || allowExternalDNS {
+		return nil
+	}
+	trimmed := strings.TrimSpace(dnsAddr)
+	if trimmed == "" {
+		return fmt.Errorf("-dns cannot be empty when -auto-route is enabled (fallback to destination IP causes a TUN routing loop); set a loopback target like 127.0.0.1:1053 or pass -allow-external-dns")
+	}
+	host, port, err := net.SplitHostPort(trimmed)
+	if err != nil || port == "" {
+		return fmt.Errorf("invalid -dns address %q: %w", dnsAddr, err)
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.IsLoopback() {
+		return fmt.Errorf("external -dns target %q is not loopback and would cause a TUN routing loop when -auto-route is enabled; use 127.0.0.1/::1 or pass -allow-external-dns", dnsAddr)
+	}
+	return nil
 }
 
 func NewBridgeHandler(initialUpstream string, dnsAddr string, log logger.ContextLogger) (*BridgeHandler, error) {

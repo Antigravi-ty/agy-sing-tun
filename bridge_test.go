@@ -149,3 +149,49 @@ func TestControlSwitchAndHotSwap(t *testing.T) {
 		t.Fatalf("expected TotalSwitches=1, got %d", h.TotalSwitches())
 	}
 }
+
+func TestParseTUNPrefixes(t *testing.T) {
+	v4, v6, err := parseTUNPrefixes("172.19.0.1/30", "fdfe:dcba:9876::1/126")
+	if err != nil {
+		t.Fatalf("expected valid v4+v6 prefixes, got err: %v", err)
+	}
+	if len(v4) != 1 || len(v6) != 1 {
+		t.Fatalf("expected 1 v4 and 1 v6 prefix, got %d/%d", len(v4), len(v6))
+	}
+
+	v4Only, v6Disabled, err := parseTUNPrefixes("172.19.0.1/30", "")
+	if err != nil {
+		t.Fatalf("expected valid v4-only when inet6 is empty, got err: %v", err)
+	}
+	if len(v4Only) != 1 || len(v6Disabled) != 0 {
+		t.Fatalf("expected 1 v4 and 0 v6 prefixes, got %d/%d", len(v4Only), len(v6Disabled))
+	}
+
+	if _, _, err := parseTUNPrefixes("fdfe:dcba:9876::1/126", ""); err == nil {
+		t.Fatal("expected error when -inet4 is an IPv6 prefix")
+	}
+	if _, _, err := parseTUNPrefixes("172.19.0.1/30", "172.19.0.1/30"); err == nil {
+		t.Fatal("expected error when -inet6 is an IPv4 prefix")
+	}
+}
+
+func TestValidateDNSLoopGuard(t *testing.T) {
+	if err := ValidateDNSLoopGuard("127.0.0.1:1053", true, false); err != nil {
+		t.Fatalf("expected loopback IPv4 DNS to pass, got %v", err)
+	}
+	if err := ValidateDNSLoopGuard("[::1]:1053", true, false); err != nil {
+		t.Fatalf("expected loopback IPv6 DNS to pass, got %v", err)
+	}
+	if err := ValidateDNSLoopGuard("", true, false); err == nil {
+		t.Fatal("expected empty -dns with auto-route to fail loop guard")
+	}
+	if err := ValidateDNSLoopGuard("8.8.8.8:53", true, false); err == nil {
+		t.Fatal("expected external -dns 8.8.8.8:53 with auto-route to fail loop guard")
+	}
+	if err := ValidateDNSLoopGuard("8.8.8.8:53", false, false); err != nil {
+		t.Fatalf("expected external -dns to pass when auto-route=false, got %v", err)
+	}
+	if err := ValidateDNSLoopGuard("8.8.8.8:53", true, true); err != nil {
+		t.Fatalf("expected external -dns to pass when allowExternalDNS=true, got %v", err)
+	}
+}
