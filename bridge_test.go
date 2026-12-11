@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -193,5 +194,80 @@ func TestValidateDNSLoopGuard(t *testing.T) {
 	}
 	if err := ValidateDNSLoopGuard("8.8.8.8:53", true, true); err != nil {
 		t.Fatalf("expected external -dns to pass when allowExternalDNS=true, got %v", err)
+	}
+}
+
+func getClosedLocalAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func TestPreflightUnreachable(t *testing.T) {
+	closed := getClosedLocalAddr(t)
+	err := CheckUpstreamReachable(closed, 300*time.Millisecond)
+	if err == nil {
+		t.Fatal("expected preflight error for unreachable upstream")
+	}
+	if !errors.Is(err, ErrUpstreamUnreachable) {
+		t.Fatalf("expected ErrUpstreamUnreachable, got %v", err)
+	}
+}
+
+func TestSwitchPreDialGuardPreservesExistingUpstream(t *testing.T) {
+	addrA, stopA := startMockSocks5Echo(t, "A")
+	defer stopA()
+
+	h, err := NewBridgeHandler(addrA, "127.0.0.1:1053", nil)
+	if err != nil {
+		t.Fatalf("NewBridgeHandler failed: %v", err)
+	}
+	mux := NewControlMux(h)
+
+	closed := getClosedLocalAddr(t)
+	body, _ := json.Marshal(switchRequest{Upstream: closed})
+	req := httptest.NewRequest(http.MethodPost, "/switch", bytes.NewBuffer(body))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway for unreachable switch target, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if h.Upstream() != addrA {
+		t.Fatalf("expected existing upstream %q preserved, got %q", addrA, h.Upstream())
+	}
+	if h.TotalSwitches() != 0 {
+		t.Fatalf("expected TotalSwitches=0 after rejected switch, got %d", h.TotalSwitches())
+	}
+}
+
+func TestPostStartCanaryAutoTeardown(t *testing.T) {
+	teardownReason := ""
+	err := RunPostStartCanary(context.Background(), func(_ context.Context) error {
+		return errors.New("dial tcp timeout")
+	}, 500*time.Millisecond, func(reason string) {
+		teardownReason = reason
+	})
+	if err == nil {
+		t.Fatal("expected canary error on failing probe")
+	}
+	if teardownReason == "" {
+		t.Fatal("expected teardown callback to receive non-empty reason")
+	}
+
+	teardownCalled := false
+	if err := RunPostStartCanary(context.Background(), func(_ context.Context) error {
+		return nil
+	}, 500*time.Millisecond, func(_ string) {
+		teardownCalled = true
+	}); err != nil {
+		t.Fatalf("expected passing canary to return nil, got %v", err)
+	}
+	if teardownCalled {
+		t.Fatal("did not expect teardown callback on passing canary")
 	}
 }

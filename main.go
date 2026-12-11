@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -47,6 +48,9 @@ func main() {
 	autoRoute := flag.Bool("auto-route", true, "Enable sing-tun auto route")
 	strictRoute := flag.Bool("strict-route", false, "Enable strict route")
 	udpTimeout := flag.Duration("udp-timeout", 5*time.Minute, "UDP NAT timeout")
+	canaryAddr := flag.String("canary-addr", "", "Post-TUN TCP canary address (defaults to -upstream)")
+	canaryTimeout := flag.Duration("canary-timeout", 8*time.Second, "Post-TUN canary timeout")
+	disableCanary := flag.Bool("disable-canary", false, "Disable post-TUN connectivity canary")
 	flag.Parse()
 
 	v4Prefixes, v6Prefixes, err := parseTUNPrefixes(*inet4, *inet6)
@@ -56,6 +60,11 @@ func main() {
 	}
 	if err := ValidateDNSLoopGuard(*dnsAddr, *autoRoute, *allowExternalDNS); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid -dns config: %v\n", err)
+		os.Exit(1)
+	}
+
+	if err := CheckUpstreamReachable(*upstream, 3*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "pre-flight failed: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -119,6 +128,34 @@ func main() {
 		os.Exit(1)
 	}
 	defer stack.Close()
+
+	if !*disableCanary {
+		target := strings.TrimSpace(*canaryAddr)
+		if target == "" {
+			target = *upstream
+		}
+		canaryErr := RunPostStartCanary(ctx, func(cCtx context.Context) error {
+			var d net.Dialer
+			c, dialErr := d.DialContext(cCtx, "tcp", target)
+			if dialErr != nil {
+				return dialErr
+			}
+			_ = c.Close()
+			return nil
+		}, *canaryTimeout, func(reason string) {
+			fmt.Fprintf(os.Stderr, "canary auto-teardown: %s\n", reason)
+			_ = stack.Close()
+			_ = tunDev.Close()
+			if ctrlSrv != nil {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = ctrlSrv.Shutdown(shutCtx)
+				shutCancel()
+			}
+		})
+		if canaryErr != nil {
+			os.Exit(1)
+		}
+	}
 
 	fmt.Printf("agy-sing-tun started: tun=%s stack=%s inet4=%s inet6=%s upstream=%s control=%s\n", *tunName, *stackName, *inet4, *inet6, *upstream, *controlAddr)
 	<-ctx.Done()

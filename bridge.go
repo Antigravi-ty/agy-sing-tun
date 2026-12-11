@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -69,6 +70,48 @@ func NewBridgeHandler(initialUpstream string, dnsAddr string, log logger.Context
 	}
 	h.totalSwitches.Store(0)
 	return h, nil
+}
+
+
+var ErrUpstreamUnreachable = errors.New("upstream unreachable")
+
+// CheckUpstreamReachable verifies TCP reachability to an upstream SOCKS5 address.
+func CheckUpstreamReachable(addr string, timeout time.Duration) error {
+	parsed := M.ParseSocksaddr(addr)
+	if !parsed.IsValid() || parsed.Port == 0 {
+		return fmt.Errorf("invalid upstream socks5 address: %q", addr)
+	}
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return fmt.Errorf("%w: reason: initial upstream %q unreachable: %v", ErrUpstreamUnreachable, addr, err)
+	}
+	_ = conn.Close()
+	return nil
+}
+
+// RunPostStartCanary runs a post-TUN connectivity probe within timeout and invokes onFail on error.
+func RunPostStartCanary(ctx context.Context, probeFn func(context.Context) error, timeout time.Duration, onFail func(reason string)) error {
+	if probeFn == nil {
+		return nil
+	}
+	cCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := probeFn(cCtx); err != nil {
+		reason := fmt.Sprintf("post-TUN canary failed: %v", err)
+		if onFail != nil {
+			onFail(reason)
+		}
+		return fmt.Errorf("reason: %s", reason)
+	}
+	return nil
+}
+
+// SetUpstreamChecked verifies TCP reachability before atomically swapping the upstream target.
+func (h *BridgeHandler) SetUpstreamChecked(addr string, timeout time.Duration) error {
+	if err := CheckUpstreamReachable(addr, timeout); err != nil {
+		return err
+	}
+	return h.SetUpstream(addr)
 }
 
 func (h *BridgeHandler) SetUpstream(addr string) error {

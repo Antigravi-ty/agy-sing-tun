@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"time"
 )
 
 type statusResponse struct {
@@ -43,8 +45,12 @@ func NewControlMux(handler *BridgeHandler) *http.ServeMux {
 			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "invalid json body"})
 			return
 		}
-		if err := handler.SetUpstream(req.Upstream); err != nil {
-			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		if err := handler.SetUpstreamChecked(req.Upstream, 2*time.Second); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrUpstreamUnreachable) {
+				status = http.StatusBadGateway
+			}
+			writeJSON(w, status, errorResponse{OK: false, Error: err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, statusResponse{
