@@ -211,6 +211,54 @@ func (h *BridgeHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.
 	_ = bufio.CopyConn(ctx, conn, remoteConn)
 }
 
+func (h *BridgeHandler) forwardDNSPacketConn(ctx context.Context, conn N.PacketConn, destination M.Socksaddr) {
+	var d net.Dialer
+	dialCtx, cancel := context.WithTimeout(ctx, h.dialTimeout)
+	dnsConn, err := d.DialContext(dialCtx, "udp", h.dnsAddr)
+	cancel()
+	if err != nil {
+		h.logger.Error("dns dial to ", h.dnsAddr, " failed: ", err)
+		return
+	}
+	defer dnsConn.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			b := buf.NewPacket()
+			n, err := dnsConn.Read(b.FreeBytes())
+			if err != nil {
+				b.Release()
+				_ = conn.Close()
+				return
+			}
+			b.Truncate(n)
+			if err := conn.WritePacket(b, destination); err != nil {
+				b.Release()
+				_ = conn.Close()
+				return
+			}
+		}
+	}()
+
+	for {
+		b := buf.NewPacket()
+		_, err := conn.ReadPacket(b)
+		if err != nil {
+			b.Release()
+			break
+		}
+		_, err = dnsConn.Write(b.Bytes())
+		b.Release()
+		if err != nil {
+			break
+		}
+	}
+	_ = dnsConn.Close()
+	<-done
+}
+
 func (h *BridgeHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, _ M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	h.activeConns.Add(1)
 	defer func() {
@@ -220,6 +268,11 @@ func (h *BridgeHandler) NewPacketConnectionEx(ctx context.Context, conn N.Packet
 			onClose(nil)
 		}
 	}()
+
+	if destination.Port == 53 && h.dnsAddr != "" {
+		h.forwardDNSPacketConn(ctx, conn, destination)
+		return
+	}
 
 	target := h.current.Load()
 	if target == nil {
