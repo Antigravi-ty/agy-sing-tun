@@ -72,7 +72,6 @@ func NewBridgeHandler(initialUpstream string, dnsAddr string, log logger.Context
 	return h, nil
 }
 
-
 var ErrUpstreamUnreachable = errors.New("upstream unreachable")
 
 // CheckUpstreamReachable verifies TCP reachability to an upstream SOCKS5 address.
