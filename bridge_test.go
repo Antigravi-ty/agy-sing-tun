@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -269,5 +270,108 @@ func TestPostStartCanaryAutoTeardown(t *testing.T) {
 	}
 	if teardownCalled {
 		t.Fatal("did not expect teardown callback on passing canary")
+	}
+}
+
+type mockPacketConn struct {
+	inCh     chan []byte
+	outCh    chan []byte
+	closedCh chan struct{}
+}
+
+func newMockPacketConn() *mockPacketConn {
+	return &mockPacketConn{
+		inCh:     make(chan []byte, 4),
+		outCh:    make(chan []byte, 4),
+		closedCh: make(chan struct{}),
+	}
+}
+
+func (m *mockPacketConn) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
+	select {
+	case <-m.closedCh:
+		return M.Socksaddr{}, io.EOF
+	case pkt := <-m.inCh:
+		_, _ = b.Write(pkt)
+		return M.ParseSocksaddr("172.19.0.1:54321"), nil
+	}
+}
+
+func (m *mockPacketConn) WritePacket(b *buf.Buffer, _ M.Socksaddr) error {
+	defer b.Release()
+	cp := append([]byte(nil), b.Bytes()...)
+	select {
+	case <-m.closedCh:
+		return io.ErrClosedPipe
+	case m.outCh <- cp:
+		return nil
+	}
+}
+
+func (m *mockPacketConn) Close() error {
+	select {
+	case <-m.closedCh:
+	default:
+		close(m.closedCh)
+	}
+	return nil
+}
+
+func (m *mockPacketConn) LocalAddr() net.Addr                { return &net.UDPAddr{IP: net.IPv4(172, 19, 0, 1)} }
+func (m *mockPacketConn) SetDeadline(_ time.Time) error      { return nil }
+func (m *mockPacketConn) SetReadDeadline(_ time.Time) error  { return nil }
+func (m *mockPacketConn) SetWriteDeadline(_ time.Time) error { return nil }
+
+func TestDNSUDP53DirectForwarding(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp failed: %v", err)
+	}
+	defer pc.Close()
+
+	go func() {
+		buf := make([]byte, 2048)
+		n, addr, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		resp := append([]byte("DNS-OK:"), buf[:n]...)
+		_, _ = pc.WriteTo(resp, addr)
+	}()
+
+	unreachableSocks := getClosedLocalAddr(t)
+	h, err := NewBridgeHandler(unreachableSocks, pc.LocalAddr().String(), nil)
+	if err != nil {
+		t.Fatalf("NewBridgeHandler failed: %v", err)
+	}
+
+	conn := newMockPacketConn()
+	done := make(chan struct{})
+	go h.NewPacketConnectionEx(
+		context.Background(),
+		conn,
+		M.ParseSocksaddr("172.19.0.1:54321"),
+		M.ParseSocksaddr("8.8.8.8:53"),
+		func(_ error) { close(done) },
+	)
+
+	query := []byte("example.com-A")
+	conn.inCh <- query
+
+	select {
+	case got := <-conn.outCh:
+		want := "DNS-OK:example.com-A"
+		if string(got) != want {
+			t.Fatalf("expected %q, got %q", want, string(got))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for direct UDP port 53 DNS response")
+	}
+
+	_ = conn.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for NewPacketConnectionEx onClose")
 	}
 }
