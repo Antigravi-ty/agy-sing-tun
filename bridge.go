@@ -33,6 +33,8 @@ type BridgeHandler struct {
 	activeConns   atomic.Int64
 	totalSwitches atomic.Int64
 	dialTimeout   time.Duration
+	attribution   *AttributionStore
+	baseDialer    N.Dialer
 }
 
 // ValidateDNSLoopGuard prevents TUN routing loops when -auto-route is enabled
@@ -64,6 +66,8 @@ func NewBridgeHandler(initialUpstream string, dnsAddr string, log logger.Context
 		dnsAddr:     dnsAddr,
 		logger:      log,
 		dialTimeout: 10 * time.Second,
+		attribution: NewAttributionStore(),
+		baseDialer:  N.SystemDialer,
 	}
 	if err := h.SetUpstream(initialUpstream); err != nil {
 		return nil, err
@@ -118,13 +122,24 @@ func (h *BridgeHandler) SetUpstream(addr string) error {
 	if !parsed.IsValid() || parsed.Port == 0 {
 		return fmt.Errorf("invalid upstream socks5 address: %q", addr)
 	}
-	client := socks.NewClient(N.SystemDialer, parsed, socks.Version5, "", "")
+	base := h.baseDialer
+	if base == nil {
+		base = N.SystemDialer
+	}
+	client := socks.NewClient(&trackingDialer{base: base}, parsed, socks.Version5, "", "")
 	h.current.Store(&upstreamTarget{
 		addr:   addr,
 		client: client,
 	})
 	h.totalSwitches.Add(1)
 	return nil
+}
+
+func (h *BridgeHandler) Attribution(port *uint16, limit int) []AttributionEntry {
+	if h.attribution == nil {
+		return []AttributionEntry{}
+	}
+	return h.attribution.Query(port, limit)
 }
 
 func (h *BridgeHandler) Upstream() string {
@@ -182,9 +197,31 @@ func (h *BridgeHandler) NewDNSPacket(payload []byte, source M.Socksaddr, destina
 	}()
 }
 
-func (h *BridgeHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+func (h *BridgeHandler) recordFlowAttribution(proto string, ephemeralPort uint16, source M.Socksaddr, destination M.Socksaddr) {
+	if h.attribution == nil || ephemeralPort == 0 {
+		return
+	}
+	pid, procPath := resolveFlowProcess(proto, source, destination)
+	h.attribution.RecordOpen(AttributionEntry{
+		EphemeralPort: ephemeralPort,
+		Proto:         proto,
+		SourceIP:      source.AddrString(),
+		SourcePort:    source.Port,
+		DstIP:         destination.AddrString(),
+		DstPort:       destination.Port,
+		PID:           pid,
+		ProcessPath:   procPath,
+		StartedAtMs:   time.Now().UnixMilli(),
+	})
+}
+
+func (h *BridgeHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	h.activeConns.Add(1)
+	var ephemeralPort uint16
 	defer func() {
+		if ephemeralPort > 0 && h.attribution != nil {
+			h.attribution.MarkClosed(ephemeralPort)
+		}
 		h.activeConns.Add(-1)
 		_ = conn.Close()
 		if onClose != nil {
@@ -199,6 +236,9 @@ func (h *BridgeHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, h.dialTimeout)
+	dialCtx = withPortRecorder(dialCtx, func(_ string, port uint16) {
+		ephemeralPort = port
+	})
 	remoteConn, err := target.client.DialContext(dialCtx, N.NetworkTCP, destination)
 	cancel()
 	if err != nil {
@@ -207,6 +247,7 @@ func (h *BridgeHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.
 	}
 	defer remoteConn.Close()
 
+	h.recordFlowAttribution("tcp", ephemeralPort, source, destination)
 	_ = bufio.CopyConn(ctx, conn, remoteConn)
 }
 
@@ -258,9 +299,13 @@ func (h *BridgeHandler) forwardDNSPacketConn(ctx context.Context, conn N.PacketC
 	<-done
 }
 
-func (h *BridgeHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, _ M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+func (h *BridgeHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	h.activeConns.Add(1)
+	var ephemeralPort uint16
 	defer func() {
+		if ephemeralPort > 0 && h.attribution != nil {
+			h.attribution.MarkClosed(ephemeralPort)
+		}
 		h.activeConns.Add(-1)
 		_ = conn.Close()
 		if onClose != nil {
@@ -279,7 +324,15 @@ func (h *BridgeHandler) NewPacketConnectionEx(ctx context.Context, conn N.Packet
 		return
 	}
 
+	var tcpPort uint16
 	dialCtx, cancel := context.WithTimeout(ctx, h.dialTimeout)
+	dialCtx = withPortRecorder(dialCtx, func(network string, port uint16) {
+		if network == N.NetworkUDP {
+			ephemeralPort = port
+		} else if tcpPort == 0 {
+			tcpPort = port
+		}
+	})
 	remoteNetPacketConn, err := target.client.ListenPacket(dialCtx, destination)
 	cancel()
 	if err != nil {
@@ -287,6 +340,11 @@ func (h *BridgeHandler) NewPacketConnectionEx(ctx context.Context, conn N.Packet
 		return
 	}
 	defer remoteNetPacketConn.Close()
+
+	if ephemeralPort == 0 {
+		ephemeralPort = tcpPort
+	}
+	h.recordFlowAttribution("udp", ephemeralPort, source, destination)
 
 	remotePacketConn := bufio.NewPacketConn(remoteNetPacketConn)
 	_ = bufio.CopyPacketConn(ctx, conn, remotePacketConn)

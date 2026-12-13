@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -12,6 +14,12 @@ type statusResponse struct {
 	Upstream      string `json:"upstream"`
 	ActiveConns   int64  `json:"activeConns"`
 	TotalSwitches int64  `json:"totalSwitches"`
+}
+
+type attributionResponse struct {
+	OK      bool               `json:"ok"`
+	Count   int                `json:"count"`
+	Entries []AttributionEntry `json:"entries"`
 }
 
 type switchRequest struct {
@@ -36,6 +44,35 @@ func NewControlMux(handler *BridgeHandler) *http.ServeMux {
 			Upstream:      handler.Upstream(),
 			ActiveConns:   handler.ActiveConns(),
 			TotalSwitches: handler.TotalSwitches(),
+		})
+	})
+
+	mux.HandleFunc("GET /attribution", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		var portPtr *uint16
+		if rawPort := strings.TrimSpace(q.Get("port")); rawPort != "" {
+			parsed, err := strconv.ParseUint(rawPort, 10, 16)
+			if err != nil || parsed == 0 {
+				writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "invalid port query parameter"})
+				return
+			}
+			p := uint16(parsed)
+			portPtr = &p
+		}
+		limit := 0
+		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+			parsed, err := strconv.Atoi(rawLimit)
+			if err != nil || parsed < 0 {
+				writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "invalid limit query parameter"})
+				return
+			}
+			limit = parsed
+		}
+		entries := handler.Attribution(portPtr, limit)
+		writeJSON(w, http.StatusOK, attributionResponse{
+			OK:      true,
+			Count:   len(entries),
+			Entries: entries,
 		})
 	})
 
