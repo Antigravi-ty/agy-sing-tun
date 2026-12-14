@@ -45,6 +45,8 @@ func main() {
 	dnsAddr := flag.String("dns", "127.0.0.1:1053", "DNS forward target (UDP)")
 	allowExternalDNS := flag.Bool("allow-external-dns", false, "Allow non-loopback -dns target when -auto-route is enabled")
 	controlAddr := flag.String("control", "127.0.0.1:11409", "HTTP control listen address")
+	ruleSocks := flag.String("rule-socks", "127.0.0.1:12345", "Rule-mode SOCKS5 frontend listen address (empty to disable)")
+	proxySocks := flag.String("proxy-socks", "127.0.0.1:12346", "Proxy-mode SOCKS5 frontend listen address (empty to disable)")
 	autoRoute := flag.Bool("auto-route", true, "Enable sing-tun auto route")
 	strictRoute := flag.Bool("strict-route", false, "Enable strict route")
 	udpTimeout := flag.Duration("udp-timeout", 5*time.Minute, "UDP NAT timeout")
@@ -74,9 +76,28 @@ func main() {
 		fmt.Fprintf(os.Stderr, "bridge init failed: %v\n", err)
 		os.Exit(1)
 	}
+	handler.ConfigureFrontend(FrontendTUN, *tunName, true)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	if strings.TrimSpace(*ruleSocks) != "" {
+		ruleFe, err := StartSocksFrontend(ctx, FrontendRuleSOCKS, strings.TrimSpace(*ruleSocks), handler, *udpTimeout)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "rule-socks frontend failed: %v\n", err)
+			os.Exit(1)
+		}
+		defer ruleFe.Close()
+	}
+
+	if strings.TrimSpace(*proxySocks) != "" {
+		proxyFe, err := StartSocksFrontend(ctx, FrontendProxySOCKS, strings.TrimSpace(*proxySocks), handler, *udpTimeout)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proxy-socks frontend failed: %v\n", err)
+			os.Exit(1)
+		}
+		defer proxyFe.Close()
+	}
 
 	var ctrlSrv *http.Server
 	if *controlAddr != "" {
@@ -157,7 +178,7 @@ func main() {
 		}
 	}
 
-	fmt.Printf("agy-sing-tun started: tun=%s stack=%s inet4=%s inet6=%s upstream=%s control=%s\n", *tunName, *stackName, *inet4, *inet6, *upstream, *controlAddr)
+	fmt.Printf("agy-sing-tun started: tun=%s stack=%s inet4=%s inet6=%s upstream=%s ruleSocks=%s proxySocks=%s control=%s\n", *tunName, *stackName, *inet4, *inet6, *upstream, *ruleSocks, *proxySocks, *controlAddr)
 	<-ctx.Done()
 
 	if ctrlSrv != nil {

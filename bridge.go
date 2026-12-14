@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,13 +20,27 @@ import (
 	"github.com/sagernet/sing/protocol/socks"
 )
 
+const (
+	FrontendTUN        = "tun"
+	FrontendRuleSOCKS  = "rule_socks"
+	FrontendProxySOCKS = "proxy_socks"
+)
+
+type frontendTracker struct {
+	mu          sync.RWMutex
+	listenAddr  string
+	enabled     bool
+	activeConns atomic.Int64
+	totalConns  atomic.Int64
+}
+
 type upstreamTarget struct {
 	addr   string
 	client *socks.Client
 }
 
-// BridgeHandler implements tun.Handler and forwards TUN flows to an atomically
-// hot-swappable SOCKS5 upstream.
+// BridgeHandler implements tun.Handler and forwards TUN and SOCKS5 frontend
+// flows to an atomically hot-swappable SOCKS5 upstream.
 type BridgeHandler struct {
 	current       atomic.Pointer[upstreamTarget]
 	dnsAddr       string
@@ -35,6 +50,7 @@ type BridgeHandler struct {
 	dialTimeout   time.Duration
 	attribution   *AttributionStore
 	baseDialer    N.Dialer
+	frontends     map[string]*frontendTracker
 }
 
 // ValidateDNSLoopGuard prevents TUN routing loops when -auto-route is enabled
@@ -68,6 +84,11 @@ func NewBridgeHandler(initialUpstream string, dnsAddr string, log logger.Context
 		dialTimeout: 10 * time.Second,
 		attribution: NewAttributionStore(),
 		baseDialer:  N.SystemDialer,
+		frontends: map[string]*frontendTracker{
+			FrontendTUN:        {},
+			FrontendRuleSOCKS:  {},
+			FrontendProxySOCKS: {},
+		},
 	}
 	if err := h.SetUpstream(initialUpstream); err != nil {
 		return nil, err
@@ -135,11 +156,57 @@ func (h *BridgeHandler) SetUpstream(addr string) error {
 	return nil
 }
 
+func (h *BridgeHandler) ConfigureFrontend(name string, listenAddr string, enabled bool) {
+	fe, ok := h.frontends[name]
+	if !ok {
+		return
+	}
+	fe.mu.Lock()
+	fe.listenAddr = listenAddr
+	fe.enabled = enabled
+	fe.mu.Unlock()
+}
+
+func (h *BridgeHandler) trackFrontendStart(name string) {
+	if fe, ok := h.frontends[name]; ok {
+		fe.activeConns.Add(1)
+		fe.totalConns.Add(1)
+	}
+}
+
+func (h *BridgeHandler) trackFrontendEnd(name string) {
+	if fe, ok := h.frontends[name]; ok {
+		fe.activeConns.Add(-1)
+	}
+}
+
+func (h *BridgeHandler) FrontendStats() map[string]FrontendStats {
+	out := make(map[string]FrontendStats, len(h.frontends))
+	for name, fe := range h.frontends {
+		fe.mu.RLock()
+		listenAddr := fe.listenAddr
+		enabled := fe.enabled
+		fe.mu.RUnlock()
+		out[name] = FrontendStats{
+			Name:        name,
+			ListenAddr:  listenAddr,
+			Enabled:     enabled,
+			ActiveConns: fe.activeConns.Load(),
+			TotalConns:  fe.totalConns.Load(),
+		}
+	}
+	return out
+}
+
 func (h *BridgeHandler) Attribution(port *uint16, limit int) []AttributionEntry {
+	return h.AttributionFiltered(port, "", limit)
+}
+
+func (h *BridgeHandler) AttributionFiltered(port *uint16, frontend string, limit int) []AttributionEntry {
 	if h.attribution == nil {
 		return []AttributionEntry{}
 	}
-	return h.attribution.Query(port, limit)
+	return h.attribution.QueryFiltered(port, frontend, limit)
 }
 
 func (h *BridgeHandler) Upstream() string {
@@ -197,13 +264,14 @@ func (h *BridgeHandler) NewDNSPacket(payload []byte, source M.Socksaddr, destina
 	}()
 }
 
-func (h *BridgeHandler) recordFlowAttribution(proto string, ephemeralPort uint16, source M.Socksaddr, destination M.Socksaddr) {
+func (h *BridgeHandler) recordFlowAttribution(frontend string, proto string, ephemeralPort uint16, source M.Socksaddr, destination M.Socksaddr) {
 	if h.attribution == nil || ephemeralPort == 0 {
 		return
 	}
 	pid, procPath := resolveFlowProcess(proto, source, destination)
 	h.attribution.RecordOpen(AttributionEntry{
 		EphemeralPort: ephemeralPort,
+		Frontend:      frontend,
 		Proto:         proto,
 		SourceIP:      source.AddrString(),
 		SourcePort:    source.Port,
@@ -216,12 +284,18 @@ func (h *BridgeHandler) recordFlowAttribution(proto string, ephemeralPort uint16
 }
 
 func (h *BridgeHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	h.handleTCPConn(ctx, FrontendTUN, conn, source, destination, onClose)
+}
+
+func (h *BridgeHandler) handleTCPConn(ctx context.Context, frontend string, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	h.activeConns.Add(1)
+	h.trackFrontendStart(frontend)
 	var ephemeralPort uint16
 	defer func() {
 		if ephemeralPort > 0 && h.attribution != nil {
 			h.attribution.MarkClosed(ephemeralPort)
 		}
+		h.trackFrontendEnd(frontend)
 		h.activeConns.Add(-1)
 		_ = conn.Close()
 		if onClose != nil {
@@ -243,11 +317,21 @@ func (h *BridgeHandler) NewConnectionEx(ctx context.Context, conn net.Conn, sour
 	cancel()
 	if err != nil {
 		h.logger.Error("tcp dial via ", target.addr, " to ", destination, " failed: ", err)
+		if lc, ok := conn.(interface{ HandshakeFailure(error) error }); ok {
+			_ = lc.HandshakeFailure(err)
+		}
 		return
 	}
 	defer remoteConn.Close()
 
-	h.recordFlowAttribution("tcp", ephemeralPort, source, destination)
+	if lc, ok := conn.(interface{ ConnHandshakeSuccess(net.Conn) error }); ok {
+		if err := lc.ConnHandshakeSuccess(conn); err != nil {
+			h.logger.Error("socks handshake reply failed: ", err)
+			return
+		}
+	}
+
+	h.recordFlowAttribution(frontend, "tcp", ephemeralPort, source, destination)
 	_ = bufio.CopyConn(ctx, conn, remoteConn)
 }
 
@@ -300,12 +384,18 @@ func (h *BridgeHandler) forwardDNSPacketConn(ctx context.Context, conn N.PacketC
 }
 
 func (h *BridgeHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	h.handlePacketConn(ctx, FrontendTUN, conn, source, destination, onClose)
+}
+
+func (h *BridgeHandler) handlePacketConn(ctx context.Context, frontend string, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	h.activeConns.Add(1)
+	h.trackFrontendStart(frontend)
 	var ephemeralPort uint16
 	defer func() {
 		if ephemeralPort > 0 && h.attribution != nil {
 			h.attribution.MarkClosed(ephemeralPort)
 		}
+		h.trackFrontendEnd(frontend)
 		h.activeConns.Add(-1)
 		_ = conn.Close()
 		if onClose != nil {
@@ -344,7 +434,7 @@ func (h *BridgeHandler) NewPacketConnectionEx(ctx context.Context, conn N.Packet
 	if ephemeralPort == 0 {
 		ephemeralPort = tcpPort
 	}
-	h.recordFlowAttribution("udp", ephemeralPort, source, destination)
+	h.recordFlowAttribution(frontend, "udp", ephemeralPort, source, destination)
 
 	remotePacketConn := bufio.NewPacketConn(remoteNetPacketConn)
 	_ = bufio.CopyPacketConn(ctx, conn, remotePacketConn)

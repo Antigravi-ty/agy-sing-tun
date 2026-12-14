@@ -9,11 +9,20 @@ import (
 	"time"
 )
 
+type FrontendStats struct {
+	Name        string `json:"name"`
+	ListenAddr  string `json:"listenAddr,omitempty"`
+	Enabled     bool   `json:"enabled"`
+	ActiveConns int64  `json:"activeConns"`
+	TotalConns  int64  `json:"totalConns"`
+}
+
 type statusResponse struct {
-	OK            bool   `json:"ok"`
-	Upstream      string `json:"upstream"`
-	ActiveConns   int64  `json:"activeConns"`
-	TotalSwitches int64  `json:"totalSwitches"`
+	OK            bool                     `json:"ok"`
+	Upstream      string                   `json:"upstream"`
+	ActiveConns   int64                    `json:"activeConns"`
+	TotalSwitches int64                    `json:"totalSwitches"`
+	Frontends     map[string]FrontendStats `json:"frontends"`
 }
 
 type attributionResponse struct {
@@ -31,6 +40,16 @@ type errorResponse struct {
 	Error string `json:"error"`
 }
 
+func buildStatusResponse(handler *BridgeHandler) statusResponse {
+	return statusResponse{
+		OK:            true,
+		Upstream:      handler.Upstream(),
+		ActiveConns:   handler.ActiveConns(),
+		TotalSwitches: handler.TotalSwitches(),
+		Frontends:     handler.FrontendStats(),
+	}
+}
+
 func NewControlMux(handler *BridgeHandler) *http.ServeMux {
 	mux := http.NewServeMux()
 
@@ -39,12 +58,7 @@ func NewControlMux(handler *BridgeHandler) *http.ServeMux {
 	})
 
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, statusResponse{
-			OK:            true,
-			Upstream:      handler.Upstream(),
-			ActiveConns:   handler.ActiveConns(),
-			TotalSwitches: handler.TotalSwitches(),
-		})
+		writeJSON(w, http.StatusOK, buildStatusResponse(handler))
 	})
 
 	mux.HandleFunc("GET /attribution", func(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +82,8 @@ func NewControlMux(handler *BridgeHandler) *http.ServeMux {
 			}
 			limit = parsed
 		}
-		entries := handler.Attribution(portPtr, limit)
+		frontend := strings.TrimSpace(q.Get("frontend"))
+		entries := handler.AttributionFiltered(portPtr, frontend, limit)
 		writeJSON(w, http.StatusOK, attributionResponse{
 			OK:      true,
 			Count:   len(entries),
@@ -90,12 +105,7 @@ func NewControlMux(handler *BridgeHandler) *http.ServeMux {
 			writeJSON(w, status, errorResponse{OK: false, Error: err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, statusResponse{
-			OK:            true,
-			Upstream:      handler.Upstream(),
-			ActiveConns:   handler.ActiveConns(),
-			TotalSwitches: handler.TotalSwitches(),
-		})
+		writeJSON(w, http.StatusOK, buildStatusResponse(handler))
 	})
 
 	return mux
