@@ -10,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -375,3 +377,59 @@ func TestDNSUDP53DirectForwarding(t *testing.T) {
 		t.Fatal("timed out waiting for NewPacketConnectionEx onClose")
 	}
 }
+
+func TestJudgeFlowLoopAndSelfIPGuard(t *testing.T) {
+	addrA, stopA := startMockSocks5Echo(t, "A")
+	defer stopA()
+
+	h, err := NewBridgeHandler(addrA, "127.0.0.1:1053", nil)
+	if err != nil {
+		t.Fatalf("NewBridgeHandler failed: %v", err)
+	}
+	h.SetTUNAddrs([]netip.Addr{
+		netip.MustParseAddr("172.19.0.1"),
+		netip.MustParseAddr("fdfe:dcba:9876::1"),
+	})
+
+	tunSrc4 := netip.MustParseAddrPort("172.19.0.1:54321")
+	tunSrc6 := netip.MustParseAddrPort("[fdfe:dcba:9876::1]:54321")
+
+	dropCases := []struct {
+		name string
+		src  netip.AddrPort
+		dst  netip.AddrPort
+	}{
+		{"invalid dst", tunSrc4, netip.AddrPort{}},
+		{"tun self v4", tunSrc4, netip.MustParseAddrPort("172.19.0.1:443")},
+		{"tun self v6", tunSrc6, netip.MustParseAddrPort("[fdfe:dcba:9876::1]:443")},
+		{"loopback v4", tunSrc4, netip.MustParseAddrPort("127.0.0.1:8080")},
+		{"loopback v6", tunSrc6, netip.MustParseAddrPort("[::1]:8080")},
+		{"multicast v4", tunSrc4, netip.MustParseAddrPort("224.0.0.251:5353")},
+		{"link-local multicast v6", tunSrc6, netip.MustParseAddrPort("[ff02::fb]:5353")},
+		{"global multicast v6", tunSrc6, netip.MustParseAddrPort("[ff0e::1]:9000")},
+		{"broadcast v4", tunSrc4, netip.MustParseAddrPort("255.255.255.255:67")},
+	}
+	for _, tc := range dropCases {
+		verdict := h.JudgeFlow(4, tc.src, tc.dst, nil)
+		if verdict.Action != tun.ActionDrop {
+			t.Fatalf("%s: expected ActionDrop, got %v", tc.name, verdict.Action)
+		}
+	}
+
+	acceptCases := []struct {
+		name string
+		src  netip.AddrPort
+		dst  netip.AddrPort
+	}{
+		{"public v4 from tun self src", tunSrc4, netip.MustParseAddrPort("1.1.1.1:443")},
+		{"fakeip v4 from tun self src", tunSrc4, netip.MustParseAddrPort("198.18.0.5:80")},
+		{"public v6 from tun self src", tunSrc6, netip.MustParseAddrPort("[2606:4700:4700::1111]:443")},
+	}
+	for _, tc := range acceptCases {
+		verdict := h.JudgeFlow(4, tc.src, tc.dst, nil)
+		if verdict.Action != tun.ActionAccept {
+			t.Fatalf("%s: expected ActionAccept, got %v", tc.name, verdict.Action)
+		}
+	}
+}
+
