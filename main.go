@@ -77,6 +77,14 @@ func main() {
 		os.Exit(1)
 	}
 	handler.ConfigureFrontend(FrontendTUN, *tunName, true)
+	tunAddrs := make([]netip.Addr, 0, len(v4Prefixes)+len(v6Prefixes))
+	for _, p := range v4Prefixes {
+		tunAddrs = append(tunAddrs, p.Addr())
+	}
+	for _, p := range v6Prefixes {
+		tunAddrs = append(tunAddrs, p.Addr())
+	}
+	handler.SetTUNAddrs(tunAddrs)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()

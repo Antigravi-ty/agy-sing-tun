@@ -51,6 +51,7 @@ type BridgeHandler struct {
 	attribution   *AttributionStore
 	baseDialer    N.Dialer
 	frontends     map[string]*frontendTracker
+	tunAddrs      atomic.Pointer[[]netip.Addr]
 }
 
 // ValidateDNSLoopGuard prevents TUN routing loops when -auto-route is enabled
@@ -224,7 +225,35 @@ func (h *BridgeHandler) TotalSwitches() int64 {
 	return h.totalSwitches.Load()
 }
 
-func (h *BridgeHandler) JudgeFlow(_ uint8, _ netip.AddrPort, _ netip.AddrPort, _ []byte) tun.FlowVerdict {
+var ipv4Broadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
+func (h *BridgeHandler) SetTUNAddrs(addrs []netip.Addr) {
+	clean := make([]netip.Addr, 0, len(addrs))
+	for _, addr := range addrs {
+		if !addr.IsValid() {
+			continue
+		}
+		clean = append(clean, addr.Unmap())
+	}
+	h.tunAddrs.Store(&clean)
+}
+
+func (h *BridgeHandler) JudgeFlow(_ uint8, _ netip.AddrPort, destination netip.AddrPort, _ []byte) tun.FlowVerdict {
+	dst := destination.Addr()
+	if !dst.IsValid() {
+		return tun.FlowVerdict{Action: tun.ActionDrop}
+	}
+	dst = dst.Unmap()
+	if dst.IsLoopback() || dst.IsMulticast() || dst.IsLinkLocalMulticast() || dst == ipv4Broadcast {
+		return tun.FlowVerdict{Action: tun.ActionDrop}
+	}
+	if ptr := h.tunAddrs.Load(); ptr != nil {
+		for _, tunAddr := range *ptr {
+			if dst == tunAddr {
+				return tun.FlowVerdict{Action: tun.ActionDrop}
+			}
+		}
+	}
 	return tun.FlowVerdict{Action: tun.ActionAccept}
 }
 
