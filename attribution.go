@@ -20,6 +20,7 @@ const (
 // back to the original TUN flow and macOS process metadata.
 type AttributionEntry struct {
 	EphemeralPort uint16 `json:"ephemeralPort"`
+	Frontend      string `json:"frontend,omitempty"`
 	Proto         string `json:"proto"`
 	SourceIP      string `json:"sourceIp"`
 	SourcePort    uint16 `json:"sourcePort"`
@@ -117,19 +118,26 @@ func (s *AttributionStore) MarkClosed(ephemeralPort uint16) {
 }
 
 func (s *AttributionStore) Query(port *uint16, limit int) []AttributionEntry {
+	return s.QueryFiltered(port, "", limit)
+}
+
+func (s *AttributionStore) QueryFiltered(port *uint16, frontend string, limit int) []AttributionEntry {
 	now := s.nowFn()
 	s.mu.Lock()
 	s.pruneLocked(now)
 	if port != nil {
 		entry, ok := s.entries[*port]
 		s.mu.Unlock()
-		if !ok {
+		if !ok || (frontend != "" && entry.Frontend != frontend) {
 			return []AttributionEntry{}
 		}
 		return []AttributionEntry{entry}
 	}
 	out := make([]AttributionEntry, 0, len(s.entries))
 	for _, entry := range s.entries {
+		if frontend != "" && entry.Frontend != frontend {
+			continue
+		}
 		out = append(out, entry)
 	}
 	s.mu.Unlock()
